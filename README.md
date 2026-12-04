@@ -94,7 +94,7 @@ Billing account (EA / MCA / partner)
 
 Safe to re-run, including to pick up new subscriptions or fill cost history gaps. The script:
 
-- Reuses an existing `wiv_account` SP. It adds a new client secret each run (`--append`, so earlier secrets keep working); update Wiv only if you want to switch to the new one
+- Reuses an existing `wiv_account` SP and, by default, its client secret: nothing new is created and the final JSON shows a placeholder, so the integration already in Wiv needs no change. Answer **y** at the secret prompt (or set `WIV_NEW_SECRET=y`) to add a new secret instead; earlier secrets keep working (`--append`)
 - Reuses an existing FOCUS export when its destination storage is valid
 - **Subscription-only mode:** reuses the storage account an existing Wiv export writes to (or a `wivbill*` account already in `rg-wiv`) instead of creating a new one. Exports already pointing there with Parquet/Snappy and month overwrite are left as they are; missing or mis-pointed ones are created or updated. New subscriptions get an export
 - Backfills only months that have no Custom export run yet, on both billing-account and subscription exports. A repointed export is backfilled in full, since its earlier runs went elsewhere
