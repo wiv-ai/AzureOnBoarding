@@ -92,12 +92,25 @@ Billing account (EA / MCA / partner)
 
 ## Idempotency and re-runs
 
-Safe to re-run. The script:
+Safe to re-run, including to pick up new subscriptions or fill cost history gaps. The script:
 
-- Reuses an existing `wiv_account` SP (does **not** rotate its secret)
-- Reuses an existing FOCUS export when destination storage is valid
+- Reuses an existing `wiv_account` SP and, by default, its client secret: nothing new is created and the final JSON shows a placeholder, so the integration already in Wiv needs no change. Answer **y** at the secret prompt (or set `WIV_NEW_SECRET=y`) to add a new secret instead; earlier secrets keep working (`--append`)
+- Reuses an existing FOCUS export when its destination storage is valid
+- **Subscription-only mode:** reuses the storage account an existing Wiv export writes to (or a `wivbill*` account already in `rg-wiv`) instead of creating a new one. Exports already pointing there with Parquet/Snappy and month overwrite are left as they are; missing or mis-pointed ones are created or updated. New subscriptions get an export
+- Backfills only months that have no Custom export run yet, on both billing-account and subscription exports. A repointed export is backfilled in full, since its earlier runs went elsewhere
 - Patches billing storage security (`allowSharedKeyAccess=false`) when needed
 - Skips role assignments that already exist
+
+## Backfill existing subscription exports
+
+Tenants onboarded in subscription-only mode before WIV-4353 have 12 months of history on the host subscription only. Run this from the same login that ran onboarding (it needs export rights on each subscription; Wiv's own service principal is read-only and cannot queue runs):
+
+```bash
+bash .cloudshell/backfill_focus_exports.sh                # all enabled subscriptions
+bash .cloudshell/backfill_focus_exports.sh <sub-id> ...   # only these subscriptions
+```
+
+It finds `WivFocusDailyExport` on each subscription and queues one Custom run per missing month. It creates nothing and leaves export settings alone, so data lands in the storage account Wiv already reads. Months that already have a Custom run are skipped, so it is safe to re-run (`FORCE=1` re-queues them). `FOCUS_EXPORT_BACKFILL_MONTHS` sets the month count (default 12).
 
 ## Product onboarding (recommended)
 

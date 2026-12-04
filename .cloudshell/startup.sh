@@ -93,22 +93,40 @@ done
 echo "   SP Object ID: $SP_OBJECT_ID"
 
 # --- Client secret ---
-# Azure never returns an existing secret. Always mint a new one (--append so prior
-# secrets keep working) so the final JSON can include a real printable value.
+# Azure never returns an existing secret's value. A new app gets a new secret.
+# On a re-run (existing app) the default is to keep the secret already saved in
+# Wiv and mint nothing, so the Wiv integration needs no change. Answer y, or set
+# WIV_NEW_SECRET=y, to add a new one (--append: earlier secrets keep working).
 echo ""
 if date --version >/dev/null 2>&1; then
   END_DATE=$(date -d "+2 years" +"%Y-%m-%d")
 else
   END_DATE=$(date -v +2y +"%Y-%m-%d")
 fi
-if [ "$SP_IS_NEW" = "y" ]; then
-  echo "🔑 Creating client secret (2y expiry)..."
-else
-  echo "🔑 Creating a new client secret (2y expiry) for the existing app..."
-  echo "   Prior secrets stay valid (--append). Use the new value printed at the end."
+KEEP_EXISTING_SECRET="n"
+CLIENT_SECRET=""
+SECRET_PLACEHOLDER="<unchanged: keep the client_secret already saved in Wiv>"
+if [ "$SP_IS_NEW" = "n" ]; then
+  NEW_SECRET_ANSWER="${WIV_NEW_SECRET:-}"
+  if [ -z "$NEW_SECRET_ANSWER" ]; then
+    echo "🔑 '$APP_DISPLAY_NAME' already exists, so Wiv already has a client secret for it."
+    read -p "   Create a new client secret? Keep 'n' unless the current one was lost or expired (y/n) [n]: " NEW_SECRET_ANSWER
+  fi
+  if ! [[ "$NEW_SECRET_ANSWER" =~ ^[Yy]$ ]]; then
+    KEEP_EXISTING_SECRET="y"
+    echo "   ✅ Keeping the existing client secret (nothing created)."
+  fi
 fi
-CLIENT_SECRET=$(az ad app credential reset --id "$APP_ID" --append --end-date "$END_DATE" --query password -o tsv)
-[ -z "$CLIENT_SECRET" ] && { echo "❌ Failed to create client secret."; exit 1; }
+if [ "$KEEP_EXISTING_SECRET" = "n" ]; then
+  if [ "$SP_IS_NEW" = "y" ]; then
+    echo "🔑 Creating client secret (2y expiry)..."
+  else
+    echo "🔑 Creating a new client secret (2y expiry) for the existing app..."
+    echo "   Prior secrets stay valid (--append). Use the new value printed at the end."
+  fi
+  CLIENT_SECRET=$(az ad app credential reset --id "$APP_ID" --append --end-date "$END_DATE" --query password -o tsv)
+  [ -z "$CLIENT_SECRET" ] && { echo "❌ Failed to create client secret."; exit 1; }
+fi
 
 # =====================================================================
 # PRIMARY: billing-account cost path (EA / MCA / CSP partner)
@@ -255,12 +273,22 @@ if [ "$RUN_SMOKE" = "y" ]; then
   echo ""
   read -p "↪️  Press Enter to run the smoke test (allow a few min if the grant was just made)... " _
 
+  SMOKE_SECRET="$CLIENT_SECRET"
+  if [ -z "$SMOKE_SECRET" ]; then
+    # Existing secret kept: it is only used here, never printed or stored.
+    read -r -s -p "   Paste the client secret saved in Wiv to test it (Enter to skip): " SMOKE_SECRET
+    echo ""
+  fi
+fi
+if [ "$RUN_SMOKE" = "y" ] && [ -z "$SMOKE_SECRET" ]; then
+  echo "   ⏭️  Smoke test skipped (no client secret entered)."
+elif [ "$RUN_SMOKE" = "y" ]; then
   echo "🔍 Acquiring SP token..."
   TOKEN=$(curl -s -X POST "https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "grant_type=client_credentials" \
     --data-urlencode "client_id=${APP_ID}" \
-    --data-urlencode "client_secret=${CLIENT_SECRET}" \
+    --data-urlencode "client_secret=${SMOKE_SECRET}" \
     --data-urlencode "scope=https://management.azure.com/.default" \
     | python3 -c "import sys,json;print(json.load(sys.stdin).get('access_token',''))" 2>/dev/null)
 
@@ -603,6 +631,29 @@ EOF
   return 1
 }
 
+# True when export JSON on stdin already writes Parquet/Snappy with month overwrite
+# to <storage resource id> / <container> / <root folder>, so a re-run can leave it alone.
+focus_export_matches_wiv() {
+  python3 -c '
+import json, sys
+storage, container, root = (a.lower() for a in sys.argv[1:4])
+try:
+    props = json.load(sys.stdin).get("properties") or {}
+except ValueError:
+    raise SystemExit(1)
+dest = ((props.get("deliveryInfo") or {}).get("destination") or {})
+compression = (props.get("compressionMode")
+    or ((props.get("definition") or {}).get("dataSet") or {}).get("configuration", {}).get("compressionMode") or "")
+ok = (str(dest.get("resourceId", "")).lower() == storage
+    and str(dest.get("container", "")).lower() == container
+    and str(dest.get("rootFolderPath", "")).lower() == root
+    and props.get("format") == "Parquet"
+    and compression.lower() == "snappy"
+    and props.get("dataOverwriteBehavior") == "OverwritePreviousReport")
+raise SystemExit(0 if ok else 1)
+' "$1" "$2" "$3"
+}
+
 build_billing_export_body() {
   cat <<EOF
 {
@@ -648,74 +699,10 @@ EOF
 
 # FOCUS export at billing-account scope: one export covers ALL billing profiles /
 # subscriptions under the EA/MCA/CSP-partner billing account.
-# 2025-03-01 is required for dataOverwriteBehavior=OverwritePreviousReport
-# (one RunID per month folder). Nested overwriteMode on the preview API does
-# not delete previous daily run folders.
-COST_EXPORT_API_VERSION="2025-03-01"
-# Override with FOCUS_EXPORT_BACKFILL_MONTHS=<n> (0 skips) for tenants with many
-# subscriptions: subscription-only onboarding queues n runs per subscription.
-FOCUS_EXPORT_BACKFILL_MONTHS="${FOCUS_EXPORT_BACKFILL_MONTHS:-12}"
-
-# Queue Custom /run for each of the prior N completed calendar months, then the
-# caller triggers an empty MonthToDate run for the current month. Azure accepts
-# at most one calendar month per Execute call; 429s are retried.
-trigger_focus_export_backfill() {
-  local export_scope_base="$1"
-  local export_name="$2"
-  local months="${3:-$FOCUS_EXPORT_BACKFILL_MONTHS}"
-  local periods period_from period_to body attempt max_attempts=5 rest_out
-
-  echo "🔄 Backfilling FOCUS export for prior ${months} month(s)..."
-  periods=$(python3 - "$months" <<'PY'
-import calendar
-import sys
-from datetime import datetime, timezone
-
-months = int(sys.argv[1])
-if months <= 0:
-    raise SystemExit(0)
-anchor = datetime.now(timezone.utc)
-year, month = anchor.year, anchor.month - months
-while month <= 0:
-    month += 12
-    year -= 1
-for _ in range(months):
-    last_day = calendar.monthrange(year, month)[1]
-    print(f"{year:04d}-{month:02d}-01T00:00:00Z {year:04d}-{month:02d}-{last_day:02d}T00:00:00Z")
-    month += 1
-    if month > 12:
-        month = 1
-        year += 1
-PY
-)
-
-  while IFS=' ' read -r period_from period_to; do
-    [ -z "$period_from" ] && continue
-    body=$(cat <<EOF
-{"timeFrame":"Custom","timePeriod":{"from":"${period_from}","to":"${period_to}"}}
-EOF
-)
-    for attempt in $(seq 1 "$max_attempts"); do
-      if rest_out=$(az rest --method POST \
-        --uri "${export_scope_base}/${export_name}/run?api-version=${COST_EXPORT_API_VERSION}" \
-        --body "$body" \
-        --headers "Content-Type=application/json" \
-        -o none 2>&1); then
-        echo "   ✅ Queued ${period_from:0:7}"
-        break
-      fi
-      if echo "$rest_out" | grep -qiE '429|TooManyRequests|throttl|Retry-After'; then
-        if [ "$attempt" -lt "$max_attempts" ]; then
-          echo "   ⏳ ${period_from:0:7} throttled — retry ${attempt}/${max_attempts} in 60s..."
-          sleep 60
-          continue
-        fi
-      fi
-      echo "   ⚠️  Could not queue backfill for ${period_from:0:7} (continuing)"
-      break
-    done
-  done <<< "$periods"
-}
+# Nested overwriteMode on the preview API does not delete previous daily run
+# folders, hence COST_EXPORT_API_VERSION 2025-03-01 (set in the lib below).
+# shellcheck source=lib/focus_export_backfill.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/focus_export_backfill.sh"
 
 # =====================================================================
 # FOCUS billing export at billing-account scope (direct blob)
@@ -895,6 +882,13 @@ print(p.get('dataOverwriteBehavior') or str(p.get('definition', {}).get('dataSet
         && echo "   ✅ Export updated to Parquet + Snappy with month overwrite" \
         || echo "   ⚠️  Could not update existing export format - it may still be CSV until recreated"
     fi
+    if [ "$SKIP_EXPORT_CREATION" = "true" ]; then
+      # Exports created before the backfill existed have no history; months that
+      # already have a Custom run are skipped, so re-runs queue only the gaps.
+      EXISTING_WITH_RUNS=$(get_focus_export "$EXPORT_SCOPE_BASE" "$EXPORT_NAME") || EXISTING_WITH_RUNS=""
+      trigger_focus_export_backfill "$EXPORT_SCOPE_BASE" "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS" \
+        "$(printf '%s' "$EXISTING_WITH_RUNS" | focus_export_done_months)"
+    fi
   elif ! az storage account show --name "$STORAGE_ACCOUNT_NAME" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
     create_storage_account "$STORAGE_ACCOUNT_NAME" "$RESOURCE_GROUP" "$AZURE_REGION" "false" || \
       echo "   ❌ Billing storage account setup failed (need Contributor + Microsoft.Storage registered)"
@@ -1035,13 +1029,39 @@ else
     ensure_resource_provider "Microsoft.Storage" || echo "   ⚠️  Microsoft.Storage registration incomplete"
     ensure_resource_provider "Microsoft.CostManagementExports" || echo "   ⚠️  Microsoft.CostManagementExports registration incomplete"
 
-    STORAGE_ACCOUNT_NAME="wivbill${UNIQUE_SUFFIX}"
-    create_storage_account "$STORAGE_ACCOUNT_NAME" "$RESOURCE_GROUP" "$AZURE_REGION" "false" || \
-      echo "   ❌ Billing storage account setup failed"
-    STORAGE_RESOURCE_ID=$(az storage account show \
-      --name "$STORAGE_ACCOUNT_NAME" \
-      --resource-group "$RESOURCE_GROUP" \
-      --query id -o tsv 2>/dev/null)
+    # Re-runs reuse the storage Wiv already reads: first the destination of an
+    # existing Wiv export (host subscription first), then a wivbill* account in
+    # rg-wiv left by an earlier partial run. Only then create a new account.
+    STORAGE_RESOURCE_ID=""
+    for sub_id in $APP_SUBSCRIPTION_ID $VISIBLE_SUB_IDS; do
+      existing_export=$(get_focus_export \
+        "https://management.azure.com/subscriptions/${sub_id}/providers/Microsoft.CostManagement/exports" \
+        "$EXPORT_NAME") || continue
+      existing_storage=$(printf '%s' "$existing_export" | focus_export_destination resourceId)
+      if [ -n "$existing_storage" ] && resolve_storage_resource_id "$existing_storage" ""; then
+        existing_container=$(printf '%s' "$existing_export" | focus_export_destination container)
+        CONTAINER_NAME="${existing_container:-$CONTAINER_NAME}"
+        echo "   ✅ Reusing billing storage '$STORAGE_ACCOUNT_NAME' (destination of the existing export on $sub_id)"
+        break
+      fi
+    done
+    if [ -z "$STORAGE_RESOURCE_ID" ]; then
+      existing_storage=$(az storage account list \
+        --resource-group "$RESOURCE_GROUP" --subscription "$APP_SUBSCRIPTION_ID" \
+        --query "[?starts_with(name, 'wivbill')].id | [0]" -o tsv 2>/dev/null || true)
+      if [ -n "$existing_storage" ] && resolve_storage_resource_id "$existing_storage" ""; then
+        echo "   ✅ Reusing billing storage '$STORAGE_ACCOUNT_NAME' in $RESOURCE_GROUP"
+      fi
+    fi
+    if [ -z "$STORAGE_RESOURCE_ID" ]; then
+      STORAGE_ACCOUNT_NAME="wivbill${UNIQUE_SUFFIX}"
+      create_storage_account "$STORAGE_ACCOUNT_NAME" "$RESOURCE_GROUP" "$AZURE_REGION" "false" || \
+        echo "   ❌ Billing storage account setup failed"
+      STORAGE_RESOURCE_ID=$(az storage account show \
+        --name "$STORAGE_ACCOUNT_NAME" \
+        --resource-group "$RESOURCE_GROUP" \
+        --query id -o tsv 2>/dev/null)
+    fi
 
     if [ -n "$STORAGE_RESOURCE_ID" ]; then
       az storage container create \
@@ -1061,36 +1081,60 @@ else
       fi
 
       EXPORT_OK=0
+      EXPORT_REUSED=0
       for sub_id in $VISIBLE_SUB_IDS; do
-        echo "📊 Creating FOCUS export on subscription $sub_id ..."
-        SAVED_ROOT="$ROOT_FOLDER"
-        ROOT_FOLDER="billing-data/${sub_id}"
-        EXPORT_BODY=$(build_billing_export_body)
-        ROOT_FOLDER="$SAVED_ROOT"
         SUB_SCOPE="https://management.azure.com/subscriptions/${sub_id}/providers/Microsoft.CostManagement/exports"
-        EXPORT_RESPONSE=$(az rest --method PUT \
-          --uri "${SUB_SCOPE}/${EXPORT_NAME}?api-version=${COST_EXPORT_API_VERSION}" \
-          --body "$EXPORT_BODY" 2>&1) || true
-        if echo "$EXPORT_RESPONSE" | grep -qiE '"name"|"id"'; then
-          EXPORT_OK=$((EXPORT_OK + 1))
-          EXPORT_PRINCIPAL=$(printf '%s' "$EXPORT_RESPONSE" | python3 -c "import sys,json; print((json.load(sys.stdin).get('identity') or {}).get('principalId') or '')" 2>/dev/null || true)
-          if [ -n "$EXPORT_PRINCIPAL" ]; then
-            assign_role_with_retry "$EXPORT_PRINCIPAL" "Storage Blob Data Contributor" "$STORAGE_RESOURCE_ID" || true
+        SUB_ROOT="billing-data/${sub_id}"
+        EXPORT_PRINCIPAL=""
+        SKIP_MONTHS=""
+        EXPORT_IS_NEW="n"
+        existing_export=$(get_focus_export "$SUB_SCOPE" "$EXPORT_NAME") || existing_export=""
+
+        if [ -n "$existing_export" ] && printf '%s' "$existing_export" \
+            | focus_export_matches_wiv "$STORAGE_RESOURCE_ID" "$CONTAINER_NAME" "$SUB_ROOT"; then
+          echo "📊 FOCUS export on subscription $sub_id already set up - reusing it"
+          EXPORT_REUSED=$((EXPORT_REUSED + 1))
+          EXPORT_PRINCIPAL=$(printf '%s' "$existing_export" | python3 -c "import sys,json; print((json.load(sys.stdin).get('identity') or {}).get('principalId') or '')" 2>/dev/null || true)
+          # Months exported to this same destination are not queued again.
+          SKIP_MONTHS=$(printf '%s' "$existing_export" | focus_export_done_months)
+        else
+          if [ -n "$existing_export" ]; then
+            echo "📊 Updating FOCUS export on subscription $sub_id (destination or format changed)..."
+          else
+            echo "📊 Creating FOCUS export on subscription $sub_id ..."
           fi
-          # Each subscription has its own export, so each needs its own history;
-          # otherwise anomaly baselines start at onboarding for every non-host subscription.
-          trigger_focus_export_backfill "$SUB_SCOPE" "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS"
+          SAVED_ROOT="$ROOT_FOLDER"
+          ROOT_FOLDER="$SUB_ROOT"
+          EXPORT_BODY=$(build_billing_export_body)
+          ROOT_FOLDER="$SAVED_ROOT"
+          EXPORT_RESPONSE=$(az rest --method PUT \
+            --uri "${SUB_SCOPE}/${EXPORT_NAME}?api-version=${COST_EXPORT_API_VERSION}" \
+            --body "$EXPORT_BODY" 2>&1) || true
+          if ! echo "$EXPORT_RESPONSE" | grep -qiE '"name"|"id"'; then
+            echo "   ⚠️  Export create failed for $sub_id: ${EXPORT_RESPONSE:0:240}"
+            continue
+          fi
+          EXPORT_OK=$((EXPORT_OK + 1))
+          EXPORT_IS_NEW="y"
+          EXPORT_PRINCIPAL=$(printf '%s' "$EXPORT_RESPONSE" | python3 -c "import sys,json; print((json.load(sys.stdin).get('identity') or {}).get('principalId') or '')" 2>/dev/null || true)
+        fi
+
+        if [ -n "$EXPORT_PRINCIPAL" ]; then
+          assign_role_with_retry "$EXPORT_PRINCIPAL" "Storage Blob Data Contributor" "$STORAGE_RESOURCE_ID" || true
+        fi
+        # Each subscription has its own export, so each needs its own history;
+        # otherwise anomaly baselines start at onboarding for every non-host subscription.
+        trigger_focus_export_backfill "$SUB_SCOPE" "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS" "$SKIP_MONTHS"
+        if [ "$EXPORT_IS_NEW" = "y" ]; then
           az rest --method POST \
             --uri "${SUB_SCOPE}/${EXPORT_NAME}/run?api-version=${COST_EXPORT_API_VERSION}" \
             --output none 2>/dev/null || echo "   Note: immediate run may not be available yet for $sub_id"
-        else
-          echo "   ⚠️  Export create failed for $sub_id: ${EXPORT_RESPONSE:0:240}"
         fi
       done
 
-      if [ "$EXPORT_OK" -gt 0 ]; then
+      if [ $((EXPORT_OK + EXPORT_REUSED)) -gt 0 ]; then
         BILLING_EXPORT_DEPLOYED="y"
-        echo "   ✅ Created $EXPORT_OK subscription-scoped FOCUS export(s), each backfilled ${FOCUS_EXPORT_BACKFILL_MONTHS} month(s)"
+        echo "   ✅ Subscription-scoped FOCUS exports: $EXPORT_OK created or updated, $EXPORT_REUSED reused (missing months backfilled)"
       else
         echo "   ❌ No subscription FOCUS exports were created."
         echo "      Your login needs Cost Management export rights (Owner or Contributor) on each subscription."
@@ -1270,8 +1314,14 @@ if [ "$BILLING_EXPORT_DEPLOYED" = "y" ]; then
 fi
 
 echo ""
-echo "🔐 CLIENT SECRET (sensitive - store in your secret manager, do not commit):"
-echo "    $CLIENT_SECRET"
+if [ "$KEEP_EXISTING_SECRET" = "y" ]; then
+  echo "🔐 CLIENT SECRET: unchanged. Keep the secret already saved in Wiv;"
+  echo "    the JSON below shows a placeholder and does not need to be re-pasted."
+  CLIENT_SECRET="$SECRET_PLACEHOLDER"
+else
+  echo "🔐 CLIENT SECRET (sensitive - store in your secret manager, do not commit):"
+  echo "    $CLIENT_SECRET"
+fi
 
 # Ready-to-paste Wiv integration secret (client_secret path; no Synapse).
 echo ""
