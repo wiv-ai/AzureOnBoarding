@@ -12,7 +12,7 @@ Synapse is **not** part of this flow. Legacy Synapse scripts remain in the repo 
 | **Billing account roles** | Enrollment Reader (EA) or Billing account reader (MCA / partner) |
 | **Per-subscription ARM roles** | Reader, Monitoring Reader, Cost Management Reader on every billed subscription (`billingSubscriptions` API). Subscriptions owned by another tenant (CSP customers, transferred subscriptions) or no longer resolvable are detected automatically and skipped with a per-tenant summary; their cost still flows through the FOCUS export. **POC:** you can grant those roles only on subscriptions you pick, and skip the management group. **MSP / CSP partner:** answer **y** to *billing export only* to skip these entirely (customer subscriptions are in customer tenants and not reachable from the partner login). |
 | **Reservations Reader** | Built-in role at `/providers/Microsoft.Capacity` so Wiv can read reservation orders. Not a per-subscription role; still granted in POC, skipped in MSP billing-export-only mode. Requires **User Access Administrator** at tenant level (Global Admin / subscription Owner is not enough; [elevate access](https://learn.microsoft.com/azure/role-based-access-control/elevate-access-global-admin) first). Onboarding fails if that assignment is denied. |
-| **FOCUS export** | Daily Parquet/Snappy at billing-account scope → `rg-wiv` storage; seeds prior **12 months** via Custom `/run` plus MonthToDate |
+| **FOCUS export** | Daily Parquet/Snappy at billing-account scope → `rg-wiv` storage; seeds prior **12 months** via Custom `/run` plus MonthToDate (set `FOCUS_EXPORT_BACKFILL_MONTHS` to change; `0` skips) |
 | **Export identity** | System-assigned managed identity on the export (required when storage has `allowSharedKeyAccess=false`) |
 | **Blob access** | Storage Blob Data Reader on the export storage account for the SP |
 | **Management group (optional)** | Reader + Monitoring Reader at a management group (inherits to subs under the MG, including new ones you place there) |
@@ -22,7 +22,7 @@ Synapse is **not** part of this flow. Legacy Synapse scripts remain in the repo 
 - Azure CLI (`az`), `curl`, `python3`
 - Logged in as a tenant/billing admin with rights to create app registrations, billing exports, and role assignments
 - **User Access Administrator** at tenant level to grant Reservations Reader at `/providers/Microsoft.Capacity` (Entra **Global Administrator** alone is not enough)
-- A billing account visible to the login (EA, MCA, or CSP partner MCA) for partner / direct onboarding. **T2 CSP customer tenants** often have none — the script skips BA setup and creates one FOCUS export per visible subscription into a new storage account (`billing_scan_all_exports`)
+- A billing account visible to the login (EA, MCA, or CSP partner MCA) for partner / direct onboarding. **T2 CSP customer tenants** often have none — the script skips BA setup and creates one FOCUS export per visible subscription into a new storage account (`billing_scan_all_exports`); each export gets its own 12-month backfill
 
 ## Quick start (Cloud Shell)
 
