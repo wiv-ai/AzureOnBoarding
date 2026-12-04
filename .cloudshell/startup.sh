@@ -93,22 +93,40 @@ done
 echo "   SP Object ID: $SP_OBJECT_ID"
 
 # --- Client secret ---
-# Azure never returns an existing secret. Always mint a new one (--append so prior
-# secrets keep working) so the final JSON can include a real printable value.
+# Azure never returns an existing secret's value. A new app gets a new secret.
+# On a re-run (existing app) the default is to keep the secret already saved in
+# Wiv and mint nothing, so the Wiv integration needs no change. Answer y, or set
+# WIV_NEW_SECRET=y, to add a new one (--append: earlier secrets keep working).
 echo ""
 if date --version >/dev/null 2>&1; then
   END_DATE=$(date -d "+2 years" +"%Y-%m-%d")
 else
   END_DATE=$(date -v +2y +"%Y-%m-%d")
 fi
-if [ "$SP_IS_NEW" = "y" ]; then
-  echo "🔑 Creating client secret (2y expiry)..."
-else
-  echo "🔑 Creating a new client secret (2y expiry) for the existing app..."
-  echo "   Prior secrets stay valid (--append). Use the new value printed at the end."
+KEEP_EXISTING_SECRET="n"
+CLIENT_SECRET=""
+SECRET_PLACEHOLDER="<unchanged: keep the client_secret already saved in Wiv>"
+if [ "$SP_IS_NEW" = "n" ]; then
+  NEW_SECRET_ANSWER="${WIV_NEW_SECRET:-}"
+  if [ -z "$NEW_SECRET_ANSWER" ]; then
+    echo "🔑 '$APP_DISPLAY_NAME' already exists, so Wiv already has a client secret for it."
+    read -p "   Create a new client secret? Keep 'n' unless the current one was lost or expired (y/n) [n]: " NEW_SECRET_ANSWER
+  fi
+  if ! [[ "$NEW_SECRET_ANSWER" =~ ^[Yy]$ ]]; then
+    KEEP_EXISTING_SECRET="y"
+    echo "   ✅ Keeping the existing client secret (nothing created)."
+  fi
 fi
-CLIENT_SECRET=$(az ad app credential reset --id "$APP_ID" --append --end-date "$END_DATE" --query password -o tsv)
-[ -z "$CLIENT_SECRET" ] && { echo "❌ Failed to create client secret."; exit 1; }
+if [ "$KEEP_EXISTING_SECRET" = "n" ]; then
+  if [ "$SP_IS_NEW" = "y" ]; then
+    echo "🔑 Creating client secret (2y expiry)..."
+  else
+    echo "🔑 Creating a new client secret (2y expiry) for the existing app..."
+    echo "   Prior secrets stay valid (--append). Use the new value printed at the end."
+  fi
+  CLIENT_SECRET=$(az ad app credential reset --id "$APP_ID" --append --end-date "$END_DATE" --query password -o tsv)
+  [ -z "$CLIENT_SECRET" ] && { echo "❌ Failed to create client secret."; exit 1; }
+fi
 
 # =====================================================================
 # PRIMARY: billing-account cost path (EA / MCA / CSP partner)
@@ -255,12 +273,22 @@ if [ "$RUN_SMOKE" = "y" ]; then
   echo ""
   read -p "↪️  Press Enter to run the smoke test (allow a few min if the grant was just made)... " _
 
+  SMOKE_SECRET="$CLIENT_SECRET"
+  if [ -z "$SMOKE_SECRET" ]; then
+    # Existing secret kept: it is only used here, never printed or stored.
+    read -r -s -p "   Paste the client secret saved in Wiv to test it (Enter to skip): " SMOKE_SECRET
+    echo ""
+  fi
+fi
+if [ "$RUN_SMOKE" = "y" ] && [ -z "$SMOKE_SECRET" ]; then
+  echo "   ⏭️  Smoke test skipped (no client secret entered)."
+elif [ "$RUN_SMOKE" = "y" ]; then
   echo "🔍 Acquiring SP token..."
   TOKEN=$(curl -s -X POST "https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "grant_type=client_credentials" \
     --data-urlencode "client_id=${APP_ID}" \
-    --data-urlencode "client_secret=${CLIENT_SECRET}" \
+    --data-urlencode "client_secret=${SMOKE_SECRET}" \
     --data-urlencode "scope=https://management.azure.com/.default" \
     | python3 -c "import sys,json;print(json.load(sys.stdin).get('access_token',''))" 2>/dev/null)
 
@@ -1286,8 +1314,14 @@ if [ "$BILLING_EXPORT_DEPLOYED" = "y" ]; then
 fi
 
 echo ""
-echo "🔐 CLIENT SECRET (sensitive - store in your secret manager, do not commit):"
-echo "    $CLIENT_SECRET"
+if [ "$KEEP_EXISTING_SECRET" = "y" ]; then
+  echo "🔐 CLIENT SECRET: unchanged. Keep the secret already saved in Wiv;"
+  echo "    the JSON below shows a placeholder and does not need to be re-pasted."
+  CLIENT_SECRET="$SECRET_PLACEHOLDER"
+else
+  echo "🔐 CLIENT SECRET (sensitive - store in your secret manager, do not commit):"
+  echo "    $CLIENT_SECRET"
+fi
 
 # Ready-to-paste Wiv integration secret (client_secret path; no Synapse).
 echo ""
