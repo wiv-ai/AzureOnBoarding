@@ -99,6 +99,17 @@ Safe to re-run. The script:
 - Patches billing storage security (`allowSharedKeyAccess=false`) when needed
 - Skips role assignments that already exist
 
+## Backfill existing subscription exports
+
+Tenants onboarded in subscription-only mode before WIV-4353 have 12 months of history on the host subscription only. Run this from the same login that ran onboarding (it needs export rights on each subscription; Wiv's own service principal is read-only and cannot queue runs):
+
+```bash
+bash .cloudshell/backfill_focus_exports.sh                # all enabled subscriptions
+bash .cloudshell/backfill_focus_exports.sh <sub-id> ...   # only these subscriptions
+```
+
+It finds `WivFocusDailyExport` on each subscription and queues one Custom run per missing month. It creates nothing and leaves export settings alone, so data lands in the storage account Wiv already reads. Months that already have a Custom run are skipped, so it is safe to re-run (`FORCE=1` re-queues them). `FOCUS_EXPORT_BACKFILL_MONTHS` sets the month count (default 12).
+
 ## Product onboarding (recommended)
 
 | Path | Auth | Same provisioning engine? |
