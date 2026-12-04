@@ -82,3 +82,63 @@ EOF
     done
   done <<< "$periods"
 }
+
+# Print the export JSON (with run history) when <scope>/<name> exists and is a
+# FocusCost export; return 1 otherwise. <scope> ends in .../exports.
+get_focus_export() {
+  local scope="$1" name="$2" out
+  out=$(az rest --method GET \
+    --uri "${scope}/${name}?api-version=${COST_EXPORT_API_VERSION}&\$expand=runHistory" 2>/dev/null) || return 1
+  printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(1)
+kind = ((data.get("properties") or {}).get("definition") or {}).get("type")
+raise SystemExit(0 if kind == "FocusCost" else 1)
+' || return 1
+  printf '%s' "$out"
+}
+
+# Read export JSON on stdin; print YYYY-MM for each month that already has a
+# Custom run (Queued, InProgress or Completed). Failed runs are not listed, so
+# they are retried.
+focus_export_done_months() {
+  python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(0)
+runs = ((data.get("properties") or {}).get("runHistory") or {}).get("value") or []
+seen = set()
+for run in runs:
+    props = run.get("properties") or {}
+    if str(props.get("status", "")).lower() not in {"queued", "inprogress", "completed"}:
+        continue
+    settings = props.get("runSettings") or {}
+    if str(settings.get("timeFrame", "")).lower() != "custom":
+        continue
+    start = str((settings.get("timePeriod") or {}).get("from") or "")
+    if len(start) >= 7:
+        seen.add(start[:7])
+for month in sorted(seen):
+    print(month)
+'
+}
+
+# Read export JSON on stdin; print one destination field: resourceId,
+# container or rootFolderPath.
+focus_export_destination() {
+  python3 -c '
+import json, sys
+field = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    raise SystemExit(0)
+dest = (((data.get("properties") or {}).get("deliveryInfo") or {}).get("destination") or {})
+print(dest.get(field) or "")
+' "$1"
+}

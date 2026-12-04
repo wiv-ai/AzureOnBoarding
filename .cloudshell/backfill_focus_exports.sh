@@ -52,32 +52,6 @@ if [ -z "$SUB_IDS" ]; then
   exit 1
 fi
 
-# Prints YYYY-MM for each completed calendar month that already has a Custom run
-# (Queued, InProgress or Completed). Failed runs are not listed, so they are retried.
-done_months_from_run_history() {
-  python3 -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except ValueError:
-    raise SystemExit(0)
-runs = ((data.get("properties") or {}).get("runHistory") or {}).get("value") or []
-seen = set()
-for run in runs:
-    props = run.get("properties") or {}
-    if str(props.get("status", "")).lower() not in {"queued", "inprogress", "completed"}:
-        continue
-    settings = props.get("runSettings") or {}
-    if str(settings.get("timeFrame", "")).lower() != "custom":
-        continue
-    start = str((settings.get("timePeriod") or {}).get("from") or "")
-    if len(start) >= 7:
-        seen.add(start[:7])
-for month in sorted(seen):
-    print(month)
-'
-}
-
 TOTAL_SUBS=0
 NO_EXPORT_SUBS=""
 FAILED_SUBS=""
@@ -90,22 +64,16 @@ for sub_id in $SUB_IDS; do
   echo "📊 ${sub_name:-$sub_id} ($sub_id)"
   scope="https://management.azure.com/subscriptions/${sub_id}/providers/Microsoft.CostManagement/exports"
 
-  if ! export_json=$(az rest --method GET \
-    --uri "${scope}/${EXPORT_NAME}?api-version=${COST_EXPORT_API_VERSION}&\$expand=runHistory" 2>&1); then
-    if echo "$export_json" | grep -qiE 'NotFound|404|does not exist'; then
-      echo "   ⏭️  No '$EXPORT_NAME' export on this subscription (not onboarded here)"
-      NO_EXPORT_SUBS="${NO_EXPORT_SUBS} ${sub_id}"
-    else
-      echo "   ❌ Could not read the export: ${export_json:0:240}"
-      FAILED_SUBS="${FAILED_SUBS} ${sub_id}"
-    fi
+  if ! export_json=$(get_focus_export "$scope" "$EXPORT_NAME"); then
+    echo "   ⏭️  No '$EXPORT_NAME' FOCUS export on this subscription (not onboarded here, or no read access)"
+    NO_EXPORT_SUBS="${NO_EXPORT_SUBS} ${sub_id}"
     echo ""
     continue
   fi
 
   skip_months=""
   if [ "$FORCE" != "1" ]; then
-    skip_months=$(printf '%s' "$export_json" | done_months_from_run_history)
+    skip_months=$(printf '%s' "$export_json" | focus_export_done_months)
   fi
 
   trigger_focus_export_backfill "$scope" "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS" "$skip_months"

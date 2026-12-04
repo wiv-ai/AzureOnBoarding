@@ -92,10 +92,12 @@ Billing account (EA / MCA / partner)
 
 ## Idempotency and re-runs
 
-Safe to re-run. The script:
+Safe to re-run, including to pick up new subscriptions or fill cost history gaps. The script:
 
-- Reuses an existing `wiv_account` SP (does **not** rotate its secret)
-- Reuses an existing FOCUS export when destination storage is valid
+- Reuses an existing `wiv_account` SP. It adds a new client secret each run (`--append`, so earlier secrets keep working); update Wiv only if you want to switch to the new one
+- Reuses an existing FOCUS export when its destination storage is valid
+- **Subscription-only mode:** reuses the storage account an existing Wiv export writes to (or a `wivbill*` account already in `rg-wiv`) instead of creating a new one. Exports already pointing there with Parquet/Snappy and month overwrite are left as they are; missing or mis-pointed ones are created or updated. New subscriptions get an export
+- Backfills only months that have no Custom export run yet, on both billing-account and subscription exports. A repointed export is backfilled in full, since its earlier runs went elsewhere
 - Patches billing storage security (`allowSharedKeyAccess=false`) when needed
 - Skips role assignments that already exist
 
