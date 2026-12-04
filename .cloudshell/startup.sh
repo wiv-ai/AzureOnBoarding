@@ -652,7 +652,9 @@ EOF
 # (one RunID per month folder). Nested overwriteMode on the preview API does
 # not delete previous daily run folders.
 COST_EXPORT_API_VERSION="2025-03-01"
-FOCUS_EXPORT_BACKFILL_MONTHS=12
+# Override with FOCUS_EXPORT_BACKFILL_MONTHS=<n> (0 skips) for tenants with many
+# subscriptions: subscription-only onboarding queues n runs per subscription.
+FOCUS_EXPORT_BACKFILL_MONTHS="${FOCUS_EXPORT_BACKFILL_MONTHS:-12}"
 
 # Queue Custom /run for each of the prior N completed calendar months, then the
 # caller triggers an empty MonthToDate run for the current month. Azure accepts
@@ -1075,6 +1077,9 @@ else
           if [ -n "$EXPORT_PRINCIPAL" ]; then
             assign_role_with_retry "$EXPORT_PRINCIPAL" "Storage Blob Data Contributor" "$STORAGE_RESOURCE_ID" || true
           fi
+          # Each subscription has its own export, so each needs its own history;
+          # otherwise anomaly baselines start at onboarding for every non-host subscription.
+          trigger_focus_export_backfill "$SUB_SCOPE" "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS"
           az rest --method POST \
             --uri "${SUB_SCOPE}/${EXPORT_NAME}/run?api-version=${COST_EXPORT_API_VERSION}" \
             --output none 2>/dev/null || echo "   Note: immediate run may not be available yet for $sub_id"
@@ -1085,11 +1090,7 @@ else
 
       if [ "$EXPORT_OK" -gt 0 ]; then
         BILLING_EXPORT_DEPLOYED="y"
-        echo "   ✅ Created $EXPORT_OK subscription-scoped FOCUS export(s)"
-        echo "🔄 Backfilling 12 months on the host subscription only (other subscriptions got MonthToDate)..."
-        trigger_focus_export_backfill \
-          "https://management.azure.com/subscriptions/${APP_SUBSCRIPTION_ID}/providers/Microsoft.CostManagement/exports" \
-          "$EXPORT_NAME" "$FOCUS_EXPORT_BACKFILL_MONTHS"
+        echo "   ✅ Created $EXPORT_OK subscription-scoped FOCUS export(s), each backfilled ${FOCUS_EXPORT_BACKFILL_MONTHS} month(s)"
       else
         echo "   ❌ No subscription FOCUS exports were created."
         echo "      Your login needs Cost Management export rights (Owner or Contributor) on each subscription."
