@@ -125,7 +125,7 @@ A tenant onboarded at billing-account scope on a `CSPCustomer` account gets an e
    az storage blob delete-batch --account-name <storage-account> --source billing-exports --pattern "billing-data/WivFocusDailyExport/*" --auth-mode login
    ```
 
-3. Tell Wiv the tenant now uses one export per subscription. Wiv must update the integration to read the per-subscription exports, even when the script reused the existing storage account and client secret. Until then, Wiv shows no cost for these subscriptions.
+3. Check that the integration in Wiv has `billing_scan_all_exports: true` and the storage account the script printed. When the script reused the existing storage account and secret, nothing in Wiv changes.
 
 ## Product onboarding (recommended)
 
