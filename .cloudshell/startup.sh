@@ -139,25 +139,86 @@ echo "   CSP partners: sign in to the partner tenant that owns the billing accou
 
 BILLING_ACCOUNT_NAME=""
 AGREEMENT=""
-BILLING_TABLE=$(az billing account list --query "[].{Name:name, Agreement:agreementType, Display:displayName}" -o table 2>/dev/null)
-if [ -z "$BILLING_TABLE" ]; then
+
+# Prints one tab-separated line per billing account:
+#   name, agreementType, accountStatus, relationship types (comma-joined), displayName
+# Reads `az billing account list -o json` from stdin. Older CLIs flatten
+# `properties`; newer ones keep it, so read both.
+billing_account_rows() {
+  python3 -c '
+import json, sys
+try:
+    accounts = json.load(sys.stdin) or []
+except ValueError:
+    accounts = []
+for account in accounts:
+    props = account.get("properties") or account
+    rel = props.get("billingRelationshipTypes") or []
+    print("\t".join([
+        account.get("name") or "",
+        props.get("agreementType") or "",
+        props.get("accountStatus") or "",
+        ",".join(rel) or "-",
+        props.get("displayName") or "",
+    ]))
+'
+}
+
+BILLING_ROWS=$(az billing account list -o json 2>/dev/null | billing_account_rows)
+if [ -z "$BILLING_ROWS" ]; then
   echo "⏭️  No billing accounts visible to the current login."
   echo "   Typical for T2 CSP / customer tenants (the billing account lives in the partner tenant)."
   echo "   Skipping billing-account roles and FOCUS export create."
   echo "   CSP partners who need to create the export: re-run in the partner tenant"
   echo "   that owns the billing account."
 else
-  echo "$BILLING_TABLE"
+  { printf 'Name\tAgreement\tStatus\tRelationship\tDisplay\n'; printf '%s\n' "$BILLING_ROWS"; } \
+    | column -t -s "$(printf '\t')" 2>/dev/null \
+    || { printf 'Name\tAgreement\tStatus\tRelationship\tDisplay\n'; printf '%s\n' "$BILLING_ROWS"; }
+
+  # A billing account marked CSPCustomer belongs to a customer that also buys
+  # Azure through a CSP partner (for example Sherweb). Subscriptions bought
+  # that way are billed by the partner, so their cost is NOT on this account
+  # and a billing-account export of it comes out empty or partial.
+  if printf '%s\n' "$BILLING_ROWS" | awk -F'\t' '$4 ~ /CSPCustomer/' | grep -q .; then
+    echo ""
+    echo "⚠️  A billing account above is marked CSPCustomer: this tenant buys Azure through a"
+    echo "   CSP partner. Subscriptions bought that way are billed by the partner, so their"
+    echo "   cost is NOT on this billing account, and an export of it is empty or partial."
+    echo "   Recommended: press Enter to skip, and the script creates one FOCUS export per"
+    echo "   subscription instead (subscription-only mode), which covers CSP subscriptions."
+    echo "   Pick a CSPCustomer account only if all the cost you need is billed directly"
+    echo "   by Microsoft."
+  fi
+
   read -p "Paste the Billing account 'Name' to target for cost (or Enter to skip): " BILLING_ACCOUNT_NAME
   if [ -z "$BILLING_ACCOUNT_NAME" ]; then
     echo "⏭️  Skipping billing-account setup (no name entered)."
   else
-    AGREEMENT=$(az billing account list --query "[?name=='${BILLING_ACCOUNT_NAME}'].agreementType | [0]" -o tsv 2>/dev/null)
+    SELECTED_ROW=$(printf '%s\n' "$BILLING_ROWS" | awk -F'\t' -v n="$BILLING_ACCOUNT_NAME" '$1 == n' | head -n 1)
+    AGREEMENT=$(printf '%s' "$SELECTED_ROW" | cut -f2)
+    ACCOUNT_STATUS=$(printf '%s' "$SELECTED_ROW" | cut -f3)
+    ACCOUNT_RELATIONSHIP=$(printf '%s' "$SELECTED_ROW" | cut -f4)
     if [ -z "$AGREEMENT" ]; then
       echo "❌ Could not resolve agreementType for '$BILLING_ACCOUNT_NAME'."
       exit 1
     fi
-    echo "   ✅ Billing account validated: $BILLING_ACCOUNT_NAME ($AGREEMENT)"
+    if [ -n "$ACCOUNT_STATUS" ] && [ "$ACCOUNT_STATUS" != "Active" ]; then
+      echo "❌ Billing account '$BILLING_ACCOUNT_NAME' is $ACCOUNT_STATUS: it has no cost to export."
+      echo "   Re-run and pick an Active account, or press Enter to use subscription-only mode."
+      exit 1
+    fi
+    case "$ACCOUNT_RELATIONSHIP" in
+      *CSPCustomer*)
+        read -p "   '$BILLING_ACCOUNT_NAME' is a CSPCustomer account: CSP subscriptions will be missing. Use it anyway? [y/N]: " USE_CSP_CUSTOMER_BA
+        if [[ ! "$USE_CSP_CUSTOMER_BA" =~ ^[Yy]$ ]]; then
+          echo "⏭️  Skipping billing-account setup: using subscription-only mode."
+          BILLING_ACCOUNT_NAME=""
+          AGREEMENT=""
+        fi
+        ;;
+    esac
+    [ -n "$BILLING_ACCOUNT_NAME" ] && echo "   ✅ Billing account validated: $BILLING_ACCOUNT_NAME ($AGREEMENT)"
   fi
 fi
 
