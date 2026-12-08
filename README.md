@@ -43,6 +43,7 @@ bash .cloudshell/startup.sh
 
 - Pick the **host subscription** (where `rg-wiv` and billing storage live)
 - Paste the **billing account name** from `az billing account list`, or **Enter to skip** when none are listed (customer / T2 CSP tenant). Skipped runs can still grant local subscription ARM roles and accept an existing FOCUS storage account name
+- **CSP customer tenants:** the billing-account list shows each account's status and relationship type. An account marked `CSPCustomer` belongs to a tenant that buys Azure through a CSP partner (for example Sherweb). The partner bills those subscriptions, so their cost is not on that account and a billing-account export of it is empty or partial. Press **Enter** to use subscription-only mode instead; picking a `CSPCustomer` account asks for confirmation. Disabled accounts are refused
 - **MSP / CSP partner:** answer **y** to the **billing export only** prompt (default **y** when the billing account is a `MicrosoftPartnerAgreement`). This skips Reservations Reader, per-subscription ARM roles and the management group; only the billing-account roles and the FOCUS export are set up
 - Optionally answer **y** to the **POC** prompt to grant Reader / Monitoring Reader only on chosen subscription IDs (skips all-billed ARM roles and the management-group step)
 - Otherwise optionally select a **management group** from the numbered list (or **Skip** — new subscriptions will not inherit MG-scoped access)
@@ -112,6 +113,20 @@ bash .cloudshell/backfill_focus_exports.sh <sub-id> ...   # only these subscript
 
 It finds `WivFocusDailyExport` on each subscription and queues one Custom run per missing month. It creates nothing and leaves export settings alone, so data lands in the storage account Wiv already reads. Months that already have a Custom run are skipped, so it is safe to re-run (`FORCE=1` re-queues them). `FOCUS_EXPORT_BACKFILL_MONTHS` sets the month count (default 12).
 
+## Move a CSP customer tenant to subscription-only mode
+
+A tenant onboarded at billing-account scope on a `CSPCustomer` account gets an export with little or no cost: in Wiv, Azure cost is empty or covers only directly billed subscriptions. To fix it:
+
+1. Re-run onboarding in the customer tenant and press **Enter** at the billing account prompt. The script keeps the existing service principal and client secret, creates one `WivFocusDailyExport` per subscription under `billing-data/<subscription-id>`, and backfills 12 months on each.
+2. Delete the old billing-account export and the files it wrote. Wiv's scan-all mode reads every Parquet file under `billing-data/`, so files left in `billing-data/WivFocusDailyExport/` would count directly billed subscriptions twice:
+
+   ```bash
+   az rest --method delete --url "https://management.azure.com/providers/Microsoft.Billing/billingAccounts/<billing-account-name>/providers/Microsoft.CostManagement/exports/WivFocusDailyExport?api-version=2025-03-01"
+   az storage blob delete-batch --account-name <storage-account> --source billing-exports --pattern "billing-data/WivFocusDailyExport/*" --auth-mode login
+   ```
+
+3. Check that the integration in Wiv has `billing_scan_all_exports: true` and the storage account the script printed. When the script reused the existing storage account and secret, nothing in Wiv changes.
+
 ## Product onboarding (recommended)
 
 | Path | Auth | Same provisioning engine? |
@@ -148,6 +163,7 @@ Existing integrations that still have `workspace_name` in the secret can use Syn
 | `AADSTS700016` in workflows | App registration deleted or wrong `tenant_id` | Re-onboard; do not bulk-delete `wiv_account-*` apps still referenced by integrations |
 | Billing export 403 | Billing role not propagated | Wait a few minutes; confirm Enrollment Reader / Billing account reader on the SP |
 | No data in Wiv yet | First export run pending | FOCUS export can take 5–30 minutes after creation |
+| Export runs complete but Azure cost in Wiv is empty or tiny | Export is on a `CSPCustomer` billing account; CSP subscriptions are billed by the partner | [Move the tenant to subscription-only mode](#move-a-csp-customer-tenant-to-subscription-only-mode) |
 
 ## License
 
