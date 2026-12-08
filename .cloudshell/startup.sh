@@ -1545,6 +1545,12 @@ echo ""
 if [ "$KEEP_EXISTING_SECRET" = "y" ]; then
   echo "🔐 CLIENT SECRET: unchanged. Keep the secret already saved in Wiv;"
   echo "    the JSON below shows a placeholder and does not need to be re-pasted."
+  if [ "$SCAN_ALL_EXPORTS" = "true" ] && [ "$BILLING_EXPORT_DEPLOYED" = "y" ]; then
+    echo ""
+    echo "⚠️  ACTION NEEDED: tell Wiv this tenant now uses one export per subscription."
+    echo "    Wiv must update the integration to read the per-subscription exports;"
+    echo "    until then, Wiv shows no cost for these subscriptions."
+  fi
   CLIENT_SECRET="$SECRET_PLACEHOLDER"
 else
   echo "🔐 CLIENT SECRET (sensitive - store in your secret manager, do not commit):"
