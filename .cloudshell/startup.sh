@@ -142,7 +142,8 @@ AGREEMENT=""
 
 # Prints one tab-separated line per billing account:
 #   name, agreementType, accountStatus, relationship types (comma-joined), displayName
-# Reads `az billing account list -o json` from stdin. Older CLIs flatten
+# Reads billing accounts as JSON from stdin: an ARM list ({"value": [...]}) or
+# the plain array `az billing account list` prints. Older CLIs flatten
 # `properties`; newer ones keep it, so read both.
 billing_account_rows() {
   python3 -c '
@@ -151,6 +152,8 @@ try:
     accounts = json.load(sys.stdin) or []
 except ValueError:
     accounts = []
+if isinstance(accounts, dict):
+    accounts = accounts.get("value") or []
 for account in accounts:
     props = account.get("properties") or account
     rel = props.get("billingRelationshipTypes") or []
@@ -164,7 +167,27 @@ for account in accounts:
 '
 }
 
-BILLING_ROWS=$(az billing account list -o json 2>/dev/null | billing_account_rows)
+# `az billing account list` uses an older Billing API that leaves out
+# billingRelationshipTypes, so read the list through ARM at BILLING_API_VERSION.
+# Each nextLink page is fetched too. Fall back to the CLI command if ARM fails.
+list_billing_accounts_json() {
+  local url="https://management.azure.com/providers/Microsoft.Billing/billingAccounts?api-version=${BILLING_API_VERSION}"
+  local page all="[]"
+  while [ -n "$url" ]; do
+    page=$(az rest --method get --url "$url" -o json 2>/dev/null) || return 1
+    all=$(printf '%s\n%s' "$all" "$page" | python3 -c '
+import json, sys
+acc_text, page_text = sys.stdin.read().split("\n", 1)
+print(json.dumps(json.loads(acc_text) + (json.loads(page_text).get("value") or [])))
+') || return 1
+    url=$(printf '%s' "$page" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("nextLink") or "")' 2>/dev/null)
+    case "$url" in /*) url="https://management.azure.com${url}" ;; esac
+  done
+  printf '%s' "$all"
+}
+
+BILLING_ACCOUNTS_JSON=$(list_billing_accounts_json) || BILLING_ACCOUNTS_JSON=$(az billing account list -o json 2>/dev/null)
+BILLING_ROWS=$(printf '%s' "$BILLING_ACCOUNTS_JSON" | billing_account_rows)
 if [ -z "$BILLING_ROWS" ]; then
   echo "⏭️  No billing accounts visible to the current login."
   echo "   Typical for T2 CSP / customer tenants (the billing account lives in the partner tenant)."
